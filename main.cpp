@@ -1,7 +1,9 @@
 #include "raylib.h"
 #include "utils.hpp"
 #include <cassert>
+#include <cmath>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <ostream>
 #include <set>
@@ -12,7 +14,7 @@ static unsigned int stream_channels = 2;
 
 struct music_buffer {
   music_buffer() : m_ring_buffer(MAX_BUFFER_SIZE) {}
-  constexpr static size_t MAX_BUFFER_SIZE = 1 << 12;
+  constexpr static size_t MAX_BUFFER_SIZE = 1 << 13;
   void load_from_buffer(void *buffer, unsigned int frames) {
     size_t offset = 0;
     if (m_offset.size() > 0 &&
@@ -56,19 +58,33 @@ int main(int argc, const char **argv) {
   SetTargetFPS(60);
 
   InitAudioDevice();
+  SetAudioStreamBufferSizeDefault(1024);
 
-  auto init_music = [&](const char *file_name) -> Music {
-    auto music = LoadMusicStream(file_name);
+  // decode once to a temp WAV: Music seeks in WAV are ~instant (MP3 rescans)
+  const std::string cache =
+      (std::filesystem::temp_directory_path() / "audio_cache.wav").string();
+  Music music{};
+  std::string cached_src; // file currently decoded into `cache`
+  auto load_song = [&](const char *file_name) {
+    if (IsMusicValid(music))
+      UnloadMusicStream(music);
+    if (cached_src != file_name) { // same file again -> reuse the WAV
+      Wave w = LoadWave(file_name);
+      WaveFormat(&w, w.sampleRate, 32, 2); // FFT expects float stereo
+      ExportWave(w, cache.c_str());
+      UnloadWave(w);
+      cached_src = file_name;
+    }
+    music = LoadMusicStream(cache.c_str());
     AttachAudioStreamProcessor(music.stream, callback);
-    return music;
+    PlayMusicStream(music);
   };
-
-  // auto music = LoadMusicStream(argv[1]);
-  auto music = init_music(argv[1]);
-  PlayMusicStream(music);
+  load_song(argv[1]);
   constexpr float skip_time = 5.0f;
   std::set<float> checkpoints;
   bool apply_hanns = false;
+  constexpr float quant_steps[] = {0.0f, 0.5f, 0.25f};
+  int quant_idx = 0;
   std::string msg;
   float msg_alpha = 0.0f;
   auto flash = [&](std::string m) {
@@ -87,13 +103,10 @@ int main(int argc, const char **argv) {
 
   while (!WindowShouldClose()) {
     UpdateMusicStream(music);
-
     if (IsFileDropped()) {
       FilePathList droppedFiles = LoadDroppedFiles();
       if (droppedFiles.count > 0) {
-        UnloadMusicStream(music);
-        music = init_music(droppedFiles.paths[0]);
-        PlayMusicStream(music);
+        load_song(droppedFiles.paths[0]);
       }
       UnloadDroppedFiles(droppedFiles);
     }
@@ -111,6 +124,8 @@ int main(int argc, const char **argv) {
       SeekMusicStream(music, GetMusicTimePlayed(music) - skip_time);
     } else if (IsKeyPressed(KEY_S)) {
       float sampled = GetMusicTimePlayed(music);
+      if (float q = quant_steps[quant_idx]; q > 0)
+        sampled = std::round(sampled / q) * q;
       checkpoints.insert(sampled);
       flash(std::format("Checkpoint {:.2f}s", sampled));
     } else if (IsKeyPressed(KEY_X)) {
@@ -135,6 +150,10 @@ int main(int argc, const char **argv) {
         flash(std::format("Deleted {:.2f}s", *it));
         checkpoints.erase(it);
       }
+    } else if (IsKeyPressed(KEY_R)) {
+      quant_idx = (quant_idx + 1) % std::size(quant_steps);
+      float q = quant_steps[quant_idx];
+      flash(q > 0 ? std::format("Snap {}s", q) : "Snap off");
     } else if (IsKeyPressed(KEY_H)) {
       apply_hanns = !apply_hanns;
     }
@@ -146,6 +165,11 @@ int main(int argc, const char **argv) {
              10, LIGHTGRAY);
     DrawText(apply_hanns ? "Hann: ON" : "Hann: OFF", 10, 25, 10,
              apply_hanns ? DARKGREEN : GRAY);
+    {
+      float q = quant_steps[quant_idx];
+      DrawText(q > 0 ? std::format("Snap: {}s", q).c_str() : "Snap: OFF", 80,
+               25, 10, q > 0 ? DARKBLUE : GRAY);
+    }
     DrawText("Checkpoints:", 10, 40, 10, GRAY);
     {
       int x = 10 + MeasureText("Checkpoints:", 10) + 6;
@@ -182,12 +206,14 @@ int main(int argc, const char **argv) {
                           255});
     }
 
-    const char *help =
-        "SPC play  A/D -+5s  S mark  X back  Q/E prev/next  W del  H hann";
+    const char *help = "SPC play  A/D -+5s  S mark  X back  Q/E prev/next  W "
+                       "del  R snap  H hann";
     DrawText(help, 10, screen_height - 16, 10, LIGHTGRAY);
 
     EndDrawing();
   }
+  UnloadMusicStream(music);
+  std::filesystem::remove(cache);
   CloseAudioDevice();
   CloseWindow();
   return 0;
