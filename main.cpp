@@ -1,9 +1,9 @@
+#include "player.hpp"
 #include "raylib.h"
 #include "utils.hpp"
 #include <cassert>
 #include <cmath>
 #include <deque>
-#include <filesystem>
 #include <iostream>
 #include <ostream>
 #include <set>
@@ -58,26 +58,10 @@ int main(int argc, const char **argv) {
   SetTargetFPS(60);
 
   InitAudioDevice();
-  SetAudioStreamBufferSizeDefault(1024);
-
-  // decode once to a temp WAV: Music seeks in WAV are ~instant (MP3 rescans)
-  const std::string cache =
-      (std::filesystem::temp_directory_path() / "audio_cache.wav").string();
-  Music music{};
-  std::string cached_src; // file currently decoded into `cache`
+  Player player(callback);
   auto load_song = [&](const char *file_name) {
-    if (IsMusicValid(music))
-      UnloadMusicStream(music);
-    if (cached_src != file_name) { // same file again -> reuse the WAV
-      Wave w = LoadWave(file_name);
-      WaveFormat(&w, w.sampleRate, 32, 2); // FFT expects float stereo
-      ExportWave(w, cache.c_str());
-      UnloadWave(w);
-      cached_src = file_name;
-    }
-    music = LoadMusicStream(cache.c_str());
-    AttachAudioStreamProcessor(music.stream, callback);
-    PlayMusicStream(music);
+    if (!player.load(file_name))
+      LOG<"ERROR">() << "Cannot load " << file_name << std::endl;
   };
   load_song(argv[1]);
   constexpr float skip_time = 5.0f;
@@ -93,16 +77,15 @@ int main(int argc, const char **argv) {
   };
 
   auto current_cp = [&]() {
-    auto it = checkpoints.upper_bound(GetMusicTimePlayed(music) + 0.05f);
+    auto it = checkpoints.upper_bound(player.time() + 0.05f);
     return it == checkpoints.begin() ? checkpoints.end() : std::prev(it);
   };
   auto jump_to = [&](float t) {
-    SeekMusicStream(music, t);
+    player.seek(t);
     flash(std::format("Checkpoint {:.2f}s", t));
   };
 
   while (!WindowShouldClose()) {
-    UpdateMusicStream(music);
     if (IsFileDropped()) {
       FilePathList droppedFiles = LoadDroppedFiles();
       if (droppedFiles.count > 0) {
@@ -112,28 +95,28 @@ int main(int argc, const char **argv) {
     }
 
     if (IsKeyPressed(KEY_SPACE)) {
-      if (IsMusicStreamPlaying(music)) {
-        PauseMusicStream(music);
+      if (player.playing()) {
+        player.pause();
       } else {
-        ResumeMusicStream(music);
+        player.resume();
         flash("Continue");
       }
     } else if (IsKeyPressed(KEY_D)) {
-      SeekMusicStream(music, GetMusicTimePlayed(music) + skip_time);
+      player.seek(player.time() + skip_time);
     } else if (IsKeyPressed(KEY_A)) {
-      SeekMusicStream(music, GetMusicTimePlayed(music) - skip_time);
+      player.seek(player.time() - skip_time);
     } else if (IsKeyPressed(KEY_S)) {
-      float sampled = GetMusicTimePlayed(music);
+      float sampled = player.time();
       if (float q = quant_steps[quant_idx]; q > 0)
         sampled = std::round(sampled / q) * q;
       checkpoints.insert(sampled);
       flash(std::format("Checkpoint {:.2f}s", sampled));
     } else if (IsKeyPressed(KEY_X)) {
-      float cur = GetMusicTimePlayed(music);
+      float cur = player.time();
       auto it = std::upper_bound(checkpoints.begin(), checkpoints.end(), cur);
       float last_checkpoint =
           (it == checkpoints.begin()) ? 0.0f : *std::prev(it);
-      SeekMusicStream(music, last_checkpoint);
+      player.seek(last_checkpoint);
       flash(std::format("Back to {:.2f}s", last_checkpoint));
     } else if (IsKeyPressed(KEY_E) && !checkpoints.empty()) {
       auto it = current_cp();
@@ -161,8 +144,8 @@ int main(int argc, const char **argv) {
 
     ClearBackground(RAYWHITE);
 
-    DrawText(std::format("Time {}", GetMusicTimePlayed(music)).c_str(), 10, 10,
-             10, LIGHTGRAY);
+    DrawText(std::format("Time {}", player.time()).c_str(), 10, 10, 10,
+             LIGHTGRAY);
     DrawText(apply_hanns ? "Hann: ON" : "Hann: OFF", 10, 25, 10,
              apply_hanns ? DARKGREEN : GRAY);
     {
@@ -201,9 +184,21 @@ int main(int argc, const char **argv) {
       float my_column_height = column_height * fft_buffer[i];
       DrawRectangleV(
           {column_size * i, screen_height * 2.0f / 3.0f - my_column_height},
-          {column_size, my_column_height},
+          {column_size, 2 * my_column_height},
           CLITERAL(Color){255, (uint8_t)(i * 255.0 / fft_buffer.size()), 0,
                           255});
+    }
+
+    column_size = (float)screen_width / global_buffer.m_ring_buffer.size();
+    column_height = 50;
+    for (size_t i = 0; i < global_buffer.m_ring_buffer.size(); ++i) {
+      float my_column_height = column_height * global_buffer.m_ring_buffer[i];
+      DrawRectangleV(
+          {column_size * i, screen_height * 2.0f / 3.0f - my_column_height},
+          {column_size, 5}, // tiny slab
+          CLITERAL(Color){
+              255, (uint8_t)(i * 255.0 / global_buffer.m_ring_buffer.size()), 0,
+              255});
     }
 
     const char *help = "SPC play  A/D -+5s  S mark  X back  Q/E prev/next  W "
@@ -212,8 +207,6 @@ int main(int argc, const char **argv) {
 
     EndDrawing();
   }
-  UnloadMusicStream(music);
-  std::filesystem::remove(cache);
   CloseAudioDevice();
   CloseWindow();
   return 0;

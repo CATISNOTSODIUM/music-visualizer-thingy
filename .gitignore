@@ -2,3 +2,5 @@ compile_commands.json
 sample/
 .cache/
 main
+
+tmp
